@@ -76,6 +76,7 @@
           Inputs="@(_CollectDeclaredReferencesInputs)"
           Outputs="$(_ReferenceTrimmerDeclaredReferencesFile)">
     <CollectDeclaredReferencesTask
+      ProjectDirectory="$(MSBuildProjectDirectory)"
       OutputFile="$(_ReferenceTrimmerDeclaredReferencesFile)"
       References="@(_ReferenceTrimmerReferences)"
       ResolvedReferences="@(_ReferenceTrimmerResolvedReferences)"

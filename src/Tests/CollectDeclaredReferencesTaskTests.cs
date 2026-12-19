@@ -18,6 +18,7 @@ public sealed class CollectDeclaredReferencesTaskTests
             var task = new CollectDeclaredReferencesTask
             {
                 BuildEngine = engine,
+                ProjectDirectory = Path.GetTempPath(),
                 OutputFile = outputFile,
                 References = null,
                 ResolvedReferences = null,
@@ -54,6 +55,7 @@ public sealed class CollectDeclaredReferencesTaskTests
             var task = new CollectDeclaredReferencesTask
             {
                 BuildEngine = engine,
+                ProjectDirectory = Path.GetTempPath(),
                 OutputFile = outputFile,
                 References = new ITaskItem[]
                 {
@@ -88,6 +90,7 @@ public sealed class CollectDeclaredReferencesTaskTests
             var task = new CollectDeclaredReferencesTask
             {
                 BuildEngine = engine,
+                ProjectDirectory = Path.GetTempPath(),
                 OutputFile = outputFile,
                 PackageReferences = new ITaskItem[]
                 {
@@ -125,6 +128,7 @@ public sealed class CollectDeclaredReferencesTaskTests
             var task = new CollectDeclaredReferencesTask
             {
                 BuildEngine = engine,
+                ProjectDirectory = Path.GetTempPath(),
                 OutputFile = outputFile,
                 ProjectReferences = [projectReference],
             };
@@ -133,7 +137,7 @@ public sealed class CollectDeclaredReferencesTaskTests
 
             Assert.IsTrue(result, "Task should succeed. Errors: " + string.Join("; ", engine.Errors));
             string expected =
-                Path.GetFullPath(projectReference.ItemSpec)
+                Path.Combine(Path.GetTempPath(), "ref", "PhysicalFileName.dll")
                 + "\tProjectReference\t"
                 + projectReference.GetMetadata("OriginalProjectReferenceItemSpec")
                 + "\t"
@@ -146,6 +150,41 @@ public sealed class CollectDeclaredReferencesTaskTests
             {
                 File.Delete(outputFile);
             }
+        }
+    }
+
+    [TestMethod]
+    public void ExecuteResolvesRelativePathsAgainstProjectDirectory()
+    {
+        // In MSBuild's multithreaded mode the process current directory is not the project directory.
+        string projectDirectory = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+        string assemblyPath = Path.Combine(projectDirectory, "lib", "Dependency.dll");
+        Directory.CreateDirectory(Path.GetDirectoryName(assemblyPath)!);
+        File.WriteAllText(assemblyPath, string.Empty);
+        try
+        {
+            var reference = new MockTaskItem("Dependency");
+            reference.SetMetadata("HintPath", Path.Combine("lib", "Dependency.dll"));
+
+            var engine = new MockBuildEngine();
+            var task = new CollectDeclaredReferencesTask
+            {
+                BuildEngine = engine,
+                ProjectDirectory = projectDirectory,
+                OutputFile = "declared.tsv",
+                References = [reference],
+            };
+
+            bool result = task.Execute();
+
+            Assert.IsTrue(result, "Task should succeed. Errors: " + string.Join("; ", engine.Errors));
+            Assert.AreEqual(
+                assemblyPath + "\tReference\tDependency",
+                File.ReadAllText(Path.Combine(projectDirectory, "declared.tsv")).TrimEnd());
+        }
+        finally
+        {
+            Directory.Delete(projectDirectory, recursive: true);
         }
     }
 

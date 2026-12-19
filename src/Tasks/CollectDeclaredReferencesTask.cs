@@ -9,6 +9,9 @@ using MSBuildTask = Microsoft.Build.Utilities.Task;
 
 namespace ReferenceTrimmer.Tasks;
 
+// Relative paths must be resolved against ProjectDirectory, not the process current directory,
+// since in multithreaded mode the current directory is shared by all projects in the process.
+[MSBuildMultiThreadableTask]
 public sealed class CollectDeclaredReferencesTask : MSBuildTask
 {
     private static readonly HashSet<string> NugetAssemblies = new(StringComparer.OrdinalIgnoreCase)
@@ -25,6 +28,9 @@ public sealed class CollectDeclaredReferencesTask : MSBuildTask
 
     private const string NoWarn = "NoWarn";
     private const string TreatAsUsed = "TreatAsUsed";
+
+    [Required]
+    public string? ProjectDirectory { get; set; }
 
     [Required]
     public string? OutputFile { get; set; }
@@ -98,16 +104,8 @@ public sealed class CollectDeclaredReferencesTask : MSBuildTask
                     var referenceSpec = reference.ItemSpec;
                     var referenceHintPath = reference.GetMetadata("HintPath");
 
-                    string? referencePath;
-                    if (!string.IsNullOrEmpty(referenceHintPath) && File.Exists(referenceHintPath))
-                    {
-                        referencePath = Path.GetFullPath(referenceHintPath);
-                    }
-                    else if (File.Exists(referenceSpec))
-                    {
-                        referencePath = Path.GetFullPath(referenceSpec);
-                    }
-                    else
+                    string? referencePath = GetExistingFileFullPath(referenceHintPath) ?? GetExistingFileFullPath(referenceSpec);
+                    if (referencePath is null)
                     {
                         var resolvedReference = ResolvedReferences?.SingleOrDefault(rr => string.Equals(rr.GetMetadata("OriginalItemSpec"), referenceSpec, StringComparison.OrdinalIgnoreCase));
                         referencePath = resolvedReference?.ItemSpec;
@@ -159,7 +157,7 @@ public sealed class CollectDeclaredReferencesTask : MSBuildTask
                         continue;
                     }
 
-                    string projectReferenceAssemblyPath = Path.GetFullPath(projectReference.ItemSpec);
+                    string projectReferenceAssemblyPath = GetFullPath(projectReference.ItemSpec);
                     string referenceProjectFile = projectReference.GetMetadata("OriginalProjectReferenceItemSpec");
                     string projectAssemblyIdentity = projectReference.GetMetadata("FusionName");
 
@@ -221,8 +219,9 @@ public sealed class CollectDeclaredReferencesTask : MSBuildTask
 
             if (OutputFile is not null)
             {
-                SaveDeclaredReferences(declaredReferences, OutputFile);
-                Log.LogMessage(MessageImportance.Low, "Saved {0} declared references to '{1}'", declaredReferences.Count, OutputFile);
+                string outputFile = GetFullPath(OutputFile);
+                SaveDeclaredReferences(declaredReferences, outputFile);
+                Log.LogMessage(MessageImportance.Low, "Saved {0} declared references to '{1}'", declaredReferences.Count, outputFile);
             }
         }
         finally
@@ -237,16 +236,17 @@ public sealed class CollectDeclaredReferencesTask : MSBuildTask
     {
         var packageInfoBuilders = new Dictionary<string, PackageInfoBuilder>(StringComparer.OrdinalIgnoreCase);
 
-        Log.LogMessage(MessageImportance.Low, "Loading lock file from '{0}'", ProjectAssetsFile);
-        var lockFile = string.IsNullOrEmpty(ProjectAssetsFile)
+        string? projectAssetsFile = string.IsNullOrEmpty(ProjectAssetsFile) ? null : GetFullPath(ProjectAssetsFile!);
+        Log.LogMessage(MessageImportance.Low, "Loading lock file from '{0}'", projectAssetsFile);
+        var lockFile = projectAssetsFile is null
             ? null
-            : LockFileUtilities.GetLockFile(ProjectAssetsFile, NullLogger.Instance);
+            : LockFileUtilities.GetLockFile(projectAssetsFile, NullLogger.Instance);
         if (lockFile is null)
         {
             // ProjectAssetsFile may be null/missing for projects that don't use NuGet restore (e.g., legacy or non-SDK projects
             // that nevertheless have items in @(PackageReference)). Without a lock file we can't resolve package contents, so
             // skip package processing rather than NRE on the null lockFile below.
-            Log.LogMessage(MessageImportance.Low, "Lock file '{0}' is null or could not be loaded; skipping PackageReference processing", ProjectAssetsFile);
+            Log.LogMessage(MessageImportance.Low, "Lock file '{0}' is null or could not be loaded; skipping PackageReference processing", projectAssetsFile);
             return new Dictionary<string, PackageInfo>(StringComparer.OrdinalIgnoreCase);
         }
 
@@ -397,6 +397,30 @@ public sealed class CollectDeclaredReferencesTask : MSBuildTask
 
     private static bool IsValidFile(string path) => !path.EndsWith("_._", StringComparison.Ordinal);
 
+    private string GetFullPath(string path) => Path.GetFullPath(Path.Combine(ProjectDirectory!, path));
+
+    private string? GetExistingFileFullPath(string path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return null;
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = GetFullPath(path);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            // Reference item specs are often assembly names rather than paths, and .NET Framework rejects some
+            // characters in paths. Such values can't be an existing file.
+            return null;
+        }
+
+        return File.Exists(fullPath) ? fullPath : null;
+    }
+
     private HashSet<string> GetTargetFrameworkAssemblyNames()
     {
         HashSet<string> targetFrameworkAssemblyNames = new();
@@ -408,7 +432,7 @@ public sealed class CollectDeclaredReferencesTask : MSBuildTask
             Log.LogMessage(MessageImportance.Low, "Scanning {0} TargetFrameworkDirectory(ies) for framework assemblies", TargetFrameworkDirectories.Length);
             foreach (ITaskItem targetFrameworkDirectory in TargetFrameworkDirectories)
             {
-                string frameworkListPath = Path.Combine(targetFrameworkDirectory.ItemSpec, "RedistList", "FrameworkList.xml");
+                string frameworkListPath = Path.Combine(GetFullPath(targetFrameworkDirectory.ItemSpec), "RedistList", "FrameworkList.xml");
                 if (!File.Exists(frameworkListPath))
                 {
                     Log.LogMessage(MessageImportance.Low, "FrameworkList.xml not found at '{0}'", frameworkListPath);
@@ -448,7 +472,7 @@ public sealed class CollectDeclaredReferencesTask : MSBuildTask
 
         if (NugetAssemblies.Contains(assemblyName.Name))
         {
-            string nugetProjectModelFile = Path.Combine(Path.GetDirectoryName(NuGetRestoreTargets)!, assemblyName.Name + ".dll");
+            string nugetProjectModelFile = Path.Combine(Path.GetDirectoryName(GetFullPath(NuGetRestoreTargets!))!, assemblyName.Name + ".dll");
             if (File.Exists(nugetProjectModelFile))
             {
                 Log.LogMessage(MessageImportance.Low, "Resolved assembly '{0}' from '{1}'", assemblyName.Name, nugetProjectModelFile);
