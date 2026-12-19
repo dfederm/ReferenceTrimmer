@@ -175,6 +175,8 @@ To make ReferenceTrimmer opt-in rather than always-on, you can default it to `fa
 ### C#
 There are two main pieces to C# support. First there is an MSBuild task which collects all references passed to the compiler. There is also a Roslyn Analyzer which determines which references are actually used and compares them against the declared references the Task gathered.
 
+The MSBuild task is thread-safe, so in MSBuild's [multithreaded mode](https://learn.microsoft.com/visualstudio/msbuild/update-task-multithreaded) (`-mt`, MSBuild 18.6+) it runs in-process rather than in a separate task host process.
+
 By default, the analyzer uses the [`GetUsedAssemblyReferences`](https://learn.microsoft.com/en-us/dotnet/api/microsoft.codeanalysis.compilation.getusedassemblyreferences) compiler API (available starting with Visual Studio 2019 version 16.10 / .NET 5). When `ReferenceTrimmerUseSymbolAnalysis` is enabled, it instead registers for symbol declarations and code operations to track which referenced assemblies contain symbols that the code actually uses.
 
 ### C++ (.vcxproj projects)

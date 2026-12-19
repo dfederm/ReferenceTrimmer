@@ -13,6 +13,7 @@ public sealed class E2ETests(TestContext testContext)
     private readonly record struct Warning(string Message, string Project, IEnumerable<string>? AltMessages = null);
 
     private static readonly (string ExePath, string Verb, string? VsInstallDir) MSBuild = GetMsBuildExeAndVerb();
+    private static readonly Lazy<Version?> MSBuildVersion = new(GetMSBuildVersion);
     internal static readonly Lazy<Dictionary<string, string>?> VsDevEnvironment = new(GetVsDevEnvironment);
 
     private static readonly Regex WarningErrorRegex = new(
@@ -720,6 +721,30 @@ public sealed class E2ETests(TestContext testContext)
             });
     }
 
+    [TestMethod]
+    public async Task MultiThreadedBuild()
+    {
+        Version? msbuildVersion = MSBuildVersion.Value;
+        if (msbuildVersion is null || msbuildVersion < new Version(18, 6))
+        {
+            Assert.Inconclusive($"Multithreaded mode requires MSBuild 18.6 or later. MSBuild version: {msbuildVersion?.ToString() ?? "unknown"}");
+        }
+
+        await RunMSBuildAsync(
+            projectFile: "ReferencedAssembly/ReferencedAssembly.csproj",
+            expectedWarnings: []);
+
+        await RunMSBuildAsync(
+            projectFile: "Library/Library.csproj",
+            expectedWarnings:
+            [
+                new Warning("RT0001: Reference ReferencedAssembly can be removed", "Library/Library.csproj"),
+                new Warning("RT0002: ProjectReference ../Dependency/Dependency.csproj can be removed", "Library/Library.csproj"),
+                new Warning("RT0003: PackageReference Newtonsoft.Json can be removed", "Library/Library.csproj"),
+            ],
+            multiThreaded: true);
+    }
+
     private static (string ExePath, string Verb, string? VsInstallDir) GetMsBuildExeAndVerb()
     {
         // On Windows, try to find Visual Studio using vswhere
@@ -741,6 +766,32 @@ public sealed class E2ETests(TestContext testContext)
 
         // Fall back to just using dotnet. Assume it's on the PATH
         return ("dotnet", "build", null);
+    }
+
+    private static Version? GetMSBuildVersion()
+    {
+        using Process? process = Process.Start(
+            new ProcessStartInfo
+            {
+                FileName = MSBuild.ExePath,
+                Arguments = MSBuild.Verb.Length == 0 ? "-version -nologo" : "msbuild -version -nologo",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+            }.WithVsDevEnvironment());
+
+        if (process is null)
+        {
+            return null;
+        }
+
+        string output = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+
+        string? versionLine = output
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .LastOrDefault();
+        return Version.TryParse(versionLine, out Version? version) ? version : null;
     }
 
     private static string? FindVsInstallDir()
@@ -850,7 +901,8 @@ public sealed class E2ETests(TestContext testContext)
         bool expectUnusedMsvcLibrariesLog = false,
         bool enableReferenceTrimmerDiagnostics = false,
         bool useSymbolAnalysis = false,
-        IReadOnlyDictionary<string, string>? globalProperties = null)
+        IReadOnlyDictionary<string, string>? globalProperties = null,
+        bool multiThreaded = false)
     {
         var testDataSourcePath = Path.GetFullPath(Path.Combine("TestData", testContext.TestName ?? string.Empty));
 
@@ -858,6 +910,7 @@ public sealed class E2ETests(TestContext testContext)
         string binlogFilePath = Path.Combine(logDirBase, Path.GetFileName(projectFile) + ".binlog");
         string warningsFilePath = Path.Combine(logDirBase, Path.GetFileName(projectFile) + ".warnings.log");
         string errorsFilePath = Path.Combine(logDirBase, Path.GetFileName(projectFile) + ".errors.log");
+        string diagnosticLogFilePath = Path.Combine(logDirBase, Path.GetFileName(projectFile) + ".diag.log");
 
         testContext.WriteLine($"Log directory: {logDirBase}");
 
@@ -876,7 +929,10 @@ public sealed class E2ETests(TestContext testContext)
                              $"-flp2:logfile=\"{warningsFilePath}\";warningsonly " +
                              $"-distributedlogger:CentralLogger,\"{loggersAssemblyPath}\"*ForwardingLogger,\"{loggersAssemblyPath}\" " +
                              (enableReferenceTrimmerDiagnostics ? "-p:EnableReferenceTrimmerDiagnostics=true " : string.Empty) +
-                             (useSymbolAnalysis ? "-p:ReferenceTrimmerUseSymbolAnalysis=true " : string.Empty);
+                             (useSymbolAnalysis ? "-p:ReferenceTrimmerUseSymbolAnalysis=true " : string.Empty) +
+                             (multiThreaded
+                                 ? $"-mt -warnAsError:MSB4286;MSB4287;MSB4288 -flp3:logfile=\"{diagnosticLogFilePath}\";verbosity=diagnostic "
+                                 : string.Empty);
 
         if (globalProperties is not null)
         {
@@ -955,6 +1011,14 @@ Actual warnings:
             {
                 Assert.IsTrue(stdOut.Contains(expectedLogOutput, StringComparison.OrdinalIgnoreCase), $"Expected log output '{expectedLogOutput}' was not found. Full console stdout: {stdOut}{Environment.NewLine}Console stderr: {stdErr}");
             }
+        }
+
+        if (multiThreaded)
+        {
+            // In multithreaded mode, MSBuild runs tasks not marked as thread-safe in a separate task host process.
+            string diagnosticLog = await File.ReadAllTextAsync(diagnosticLogFilePath, testContext.CancellationToken);
+            Assert.IsTrue(diagnosticLog.Contains("Task \"CollectDeclaredReferencesTask\"", StringComparison.Ordinal), "CollectDeclaredReferencesTask did not run");
+            Assert.IsFalse(diagnosticLog.Contains("Launching task \"CollectDeclaredReferencesTask\"", StringComparison.Ordinal), "CollectDeclaredReferencesTask ran in a task host process instead of in-process");
         }
 
         // local tests run debug, CI builds run release, thus the assertion needs to look for the file
