@@ -1014,6 +1014,95 @@ public sealed class AnalyzerTests(TestContext testContext)
     }
 
     [TestMethod]
+    public async Task UsedViaUnusedConstructorOverloadOnGenericBaseType()
+    {
+        // Constructor parameters are tracked on the generic definition, so the unused overload's
+        // ProviderDependency must be credited, and the type argument's assembly through the
+        // constructed base type's type arguments.
+        var providerDep = EmitDependency(
+            "namespace ProviderDependency { public class Class1 { } }",
+            assemblyName: "ProviderDependencyAsm");
+        var typeArgDep = EmitDependency(
+            "namespace TypeArgDependency { public class Arg { } }",
+            assemblyName: "TypeArgDependencyAsm");
+        var provider = EmitDependency(
+            @"namespace Provider {
+                public class Base<T> {
+                    public Base() { }
+                    public Base(ProviderDependency.Class1 c) { }
+                    public Base(System.Collections.Generic.List<T> items) { }
+                }
+            }",
+            assemblyName: "ProviderAsm",
+            additionalReferences: [providerDep.Reference]);
+        var diagnostics = await RunAnalyzerAsync(
+            "public class Consumer : Provider.Base<TypeArgDependency.Arg> { public Consumer() : base() { } }",
+            [(provider.Reference, provider.Path, "ProjectReference", "../Provider/Provider.csproj"),
+             (providerDep.Reference, providerDep.Path, "ProjectReference", "../ProviderDependency/ProviderDependency.csproj"),
+             (typeArgDep.Reference, typeArgDep.Path, "ProjectReference", "../TypeArgDependency/TypeArgDependency.csproj")]);
+        AssertNoDiagnostics(diagnostics);
+    }
+
+    [TestMethod]
+    public async Task ConstructorOverloadWalkOnceForDifferentlyConstructedGenericBases()
+    {
+        // Two consumers derive from different constructions of the same generic base. The
+        // constructor walk is done once for the definition, so the type arguments of both
+        // constructions must still be credited.
+        var providerDep = EmitDependency(
+            "namespace ProviderDependency { public class Class1 { } }",
+            assemblyName: "ProviderDependencyAsm");
+        var arg1Dep = EmitDependency(
+            "namespace Arg1Dependency { public class Arg1 { } }",
+            assemblyName: "Arg1DependencyAsm");
+        var arg2Dep = EmitDependency(
+            "namespace Arg2Dependency { public class Arg2 { } }",
+            assemblyName: "Arg2DependencyAsm");
+        var provider = EmitDependency(
+            @"namespace Provider {
+                public class Base<T> {
+                    public Base() { }
+                    public Base(T value, ProviderDependency.Class1 c) { }
+                }
+            }",
+            assemblyName: "ProviderAsm",
+            additionalReferences: [providerDep.Reference]);
+        var diagnostics = await RunAnalyzerAsync(
+            @"public class Consumer1 : Provider.Base<Arg1Dependency.Arg1> { }
+              public class Consumer2 : Provider.Base<Arg2Dependency.Arg2> { }",
+            [(provider.Reference, provider.Path, "ProjectReference", "../Provider/Provider.csproj"),
+             (providerDep.Reference, providerDep.Path, "ProjectReference", "../ProviderDependency/ProviderDependency.csproj"),
+             (arg1Dep.Reference, arg1Dep.Path, "ProjectReference", "../Arg1Dependency/Arg1Dependency.csproj"),
+             (arg2Dep.Reference, arg2Dep.Path, "ProjectReference", "../Arg2Dependency/Arg2Dependency.csproj")]);
+        AssertNoDiagnostics(diagnostics);
+    }
+
+    [TestMethod]
+    public async Task UsedViaConstructorOfBaseNestedInGenericType()
+    {
+        // The base type is nested in a generic type, so its constructor signatures use the
+        // containing type's type parameter. The containing type's type argument must be credited.
+        var argDep = EmitDependency(
+            "namespace ArgDependency { public class Arg { } }",
+            assemblyName: "ArgDependencyAsm");
+        var provider = EmitDependency(
+            @"namespace Provider {
+                public class Outer<T> {
+                    public class Inner {
+                        public Inner() { }
+                        public Inner(T value) { }
+                    }
+                }
+            }",
+            assemblyName: "ProviderAsm");
+        var diagnostics = await RunAnalyzerAsync(
+            "public class Consumer : Provider.Outer<ArgDependency.Arg>.Inner { }",
+            [(provider.Reference, provider.Path, "ProjectReference", "../Provider/Provider.csproj"),
+             (argDep.Reference, argDep.Path, "ProjectReference", "../ArgDependency/ArgDependency.csproj")]);
+        AssertNoDiagnostics(diagnostics);
+    }
+
+    [TestMethod]
     public async Task UsedViaUnusedMethodOverloadOnInstanceMethod()
     {
         // Same metadata-closure shape as #146, but for instance method overloads. When source
