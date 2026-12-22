@@ -228,9 +228,22 @@ public class ReferenceTrimmerAnalyzer : DiagnosticAnalyzer
         // Tracks (type, memberName) pairs whose overload-sibling walk has already been
         // performed, and (type) for whole-type indexer scans. Keyed by INamedTypeSymbol with
         // SymbolEqualityComparer to dedup across distinct INamedTypeSymbol instances that
-        // refer to the same constructed type.
-        var memberLookupWalked = new ConcurrentDictionary<INamedTypeSymbol, ConcurrentDictionary<string, byte>>(SymbolEqualityComparer.Default);
+        // refer to the same constructed type. A flat (type, name) key avoids a nested
+        // ConcurrentDictionary per type, which allocates a lock per processor.
+        var memberLookupWalked = new ConcurrentDictionary<(INamedTypeSymbol Type, string Name), byte>(TypeAndNameComparer.Instance);
         var indexerLookupWalked = new ConcurrentDictionary<INamedTypeSymbol, byte>(SymbolEqualityComparer.Default);
+
+        // Tracks generic type definitions (or non-generic types) whose instance constructor
+        // parameters have already been tracked. Base types are shared by many derived types,
+        // and InstanceConstructors on a constructed generic type substitutes every signature
+        // on each call, so the walk is done once per definition.
+        var constructorParametersWalked = new ConcurrentDictionary<INamedTypeSymbol, byte>(SymbolEqualityComparer.Default);
+
+        // Tracks receiver types (with member names) whose base chain and interfaces have already
+        // been walked for overload siblings or indexers. Every call site on the same receiver type
+        // would otherwise repeat the walk, including computing AllInterfaces of constructed types.
+        var receiverLookupWalked = new ConcurrentDictionary<(INamedTypeSymbol Type, string Name), byte>(TypeAndNameComparer.Instance);
+        var receiverIndexerLookupWalked = new ConcurrentDictionary<INamedTypeSymbol, byte>(SymbolEqualityComparer.Default);
 #pragma warning restore RS1024
 
         void TrackAssembly(IAssemblySymbol? assembly)
@@ -373,9 +386,27 @@ public class ReferenceTrimmerAnalyzer : DiagnosticAnalyzer
         // pick the best match -- a sibling overload that takes a type from an unreferenced
         // assembly produces CS0012 even when no source call selects it.
         // See dfederm/ReferenceTrimmer#146.
+        //
+        // The parameters are tracked on the original definition: a constructed type's signatures
+        // differ only by the substituted type arguments, which are tracked here (including those of
+        // containing types) and by the callers.
         void TrackInstanceConstructorParameters(INamedTypeSymbol type)
         {
-            foreach (IMethodSymbol ctor in type.InstanceConstructors)
+            for (INamedTypeSymbol? containingType = type.ContainingType; containingType != null; containingType = containingType.ContainingType)
+            {
+                foreach (ITypeSymbol typeArg in containingType.TypeArguments)
+                {
+                    TrackType(typeArg);
+                }
+            }
+
+            INamedTypeSymbol definition = type.OriginalDefinition;
+            if (!constructorParametersWalked.TryAdd(definition, 0))
+            {
+                return;
+            }
+
+            foreach (IMethodSymbol ctor in definition.InstanceConstructors)
             {
                 foreach (IParameterSymbol param in ctor.Parameters)
                 {
@@ -401,6 +432,11 @@ public class ReferenceTrimmerAnalyzer : DiagnosticAnalyzer
                 return;
             }
 
+            if (!receiverLookupWalked.TryAdd((named, memberName!), 0))
+            {
+                return;
+            }
+
             for (INamedTypeSymbol? t = named; t != null; t = t.BaseType)
             {
                 TrackOverloadSiblingsOnType(t, memberName!);
@@ -414,10 +450,7 @@ public class ReferenceTrimmerAnalyzer : DiagnosticAnalyzer
 
         void TrackOverloadSiblingsOnType(INamedTypeSymbol type, string memberName)
         {
-            ConcurrentDictionary<string, byte> namesForType = memberLookupWalked.GetOrAdd(
-                type,
-                static _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal));
-            if (!namesForType.TryAdd(memberName, 0))
+            if (!memberLookupWalked.TryAdd((type, memberName), 0))
             {
                 return;
             }
@@ -451,7 +484,7 @@ public class ReferenceTrimmerAnalyzer : DiagnosticAnalyzer
         // interfaces participate in overload resolution and must have resolvable signatures.
         void TrackIndexerSiblings(ITypeSymbol? receiverType)
         {
-            if (receiverType is not INamedTypeSymbol named)
+            if (receiverType is not INamedTypeSymbol named || !receiverIndexerLookupWalked.TryAdd(named, 0))
             {
                 return;
             }
@@ -1316,6 +1349,18 @@ public class ReferenceTrimmerAnalyzer : DiagnosticAnalyzer
 
     private static string? GetReferencePath(MetadataReference reference)
         => (reference as PortableExecutableReference)?.FilePath;
+
+    private sealed class TypeAndNameComparer : IEqualityComparer<(INamedTypeSymbol Type, string Name)>
+    {
+        public static readonly TypeAndNameComparer Instance = new();
+
+        public bool Equals((INamedTypeSymbol Type, string Name) x, (INamedTypeSymbol Type, string Name) y)
+            => string.Equals(x.Name, y.Name, StringComparison.Ordinal)
+                && SymbolEqualityComparer.Default.Equals(x.Type, y.Type);
+
+        public int GetHashCode((INamedTypeSymbol Type, string Name) obj)
+            => unchecked((SymbolEqualityComparer.Default.GetHashCode(obj.Type) * -1521134295) + StringComparer.Ordinal.GetHashCode(obj.Name));
+    }
 
     private sealed class ReferenceInfo(IAssemblySymbol assembly)
     {
